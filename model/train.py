@@ -1,143 +1,145 @@
-"""Языковая модель ГорчокAI: маленький трансформер, написанный с нуля на numpy.
-Никаких готовых моделей и API. Прямой и обратный проход написаны вручную."""
-import base64, json, os, re, sys, random
+"""ГоршокAI: посимвольная языковая модель (маленький GPT), обучаемая с нуля.
+Веса стартуют случайными. Никаких готовых моделей и API.
+Данные: русская Википедия (CC BY-SA) и диалоги из папки data."""
+import base64, json, math, os, random, sys, time
 import numpy as np
+import torch, torch.nn as nn, torch.nn.functional as F
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "data"))
 from dialogs import D
 
-random.seed(1); rng = np.random.default_rng(1)
-CTX, DIM, HEADS, LAYERS = 48, 96, 4, 2
-STEPS = int(os.environ.get("STEPS", 3500))
-BATCH = 32
+CTX, DIM, HEADS, LAYERS, BATCH = 256, 256, 8, 6, 32
+MINUTES = float(os.environ.get("TRAIN_MINUTES", 300))
+CHARS = ["\0", "\n", " "] + list("абвгдежзийклмнопрстуфхцчшщъыьэюяАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ"
+         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,!?:;-—()«»\"'+=*/%")
+STOI = {c: i for i, c in enumerate(CHARS)}
+random.seed(1); torch.manual_seed(1)
 
-def tok(s):
-    return re.findall(r"[a-zа-я0-9]+|[.,!?:]", s.lower().replace("ё", "е"))
+def encode(s):
+    s = s.replace("ё", "е").replace("Ё", "Е").replace("–", "—")
+    return [STOI[c] for c in s if c in STOI]
 
-# ---------- данные ----------
-pairs = [(tok(q), [tok(a) for a in ans]) for qs, ans in D for q in qs]
-user_lines = [tok(l) for l in open(os.path.join(ROOT, "data", "my_text.txt"), encoding="utf-8") if tok(l)]
-# строки пользователя: каждая следующая строка считается ответом на предыдущую
-pairs += [(a, [b]) for a, b in zip(user_lines, user_lines[1:])]
+# ---------- диалоги ----------
+pairs = [(q, a) for qs, a in D for q in qs]
+lines = [l.strip() for l in open(os.path.join(ROOT, "data", "my_text.txt"), encoding="utf-8") if l.strip()]
+pairs += [(a, [b]) for a, b in zip(lines, lines[1:])]
+for _ in range(1500):
+    a, b = random.randint(0, 50), random.randint(0, 50)
+    pairs.append((f"сколько будет {a} + {b}", [f"будет {a+b}."]))
 
-words = sorted({w for q, ans in pairs for s in [q] + ans for w in s})
-itos = ["<pad>", "<q>", "<a>", "<end>", "<unk>"] + words
-stoi = {w: i for i, w in enumerate(itos)}
-V = len(itos)
+def cap(s): return s[:1].upper() + s[1:]
 
-def sample():
-    s = []
-    for _ in range(random.choice([1, 1, 2])):
+def dialog_window():
+    s = ""
+    while len(s) <= CTX:
         q, ans = random.choice(pairs)
-        q = [w for w in q]
-        if random.random() < 0.3: q = q + [random.choice("?!.")]
-        s += ["<q>"] + q + ["<a>"] + random.choice(ans) + ["<end>"]
-    return [stoi[w] for w in s][-(CTX + 1):]
+        if random.random() < 0.4: q = cap(q)
+        if random.random() < 0.4 and q[-1] not in "?!.": q += random.choice("?!.")
+        s += f"В: {q}\nО: {cap(random.choice(ans))}\n\n"
+    return encode(s)[:CTX + 1]
 
-def batch():
-    x = np.zeros((BATCH, CTX), int); y = np.full((BATCH, CTX), -1)
-    for i in range(BATCH):
-        s = sample()
-        x[i, :len(s) - 1] = s[:-1]; y[i, :len(s) - 1] = s[1:]
-    n = max(int((y >= 0).sum(1).max()), 1)
-    return x[:, :n], y[:, :n]
+def load_wiki():
+    from huggingface_hub import HfApi, hf_hub_download
+    import pyarrow.parquet as pq
+    repo = "wikimedia/wikipedia"
+    name = sorted(f for f in HfApi().list_repo_files(repo, repo_type="dataset") if f.startswith("20231101.ru/"))[0]
+    pf = pq.ParquetFile(hf_hub_download(repo, name, repo_type="dataset"))
+    out, total = [], 0
+    for b in pf.iter_batches(batch_size=500, columns=["text"]):
+        t = np.array(encode("\n\n".join(b.column(0).to_pylist())), np.uint8)
+        out.append(t); total += len(t)
+        if total > 300_000_000: break
+    data = np.concatenate(out)
+    print(f"Википедия: {len(data):,} символов", flush=True)
+    return torch.from_numpy(data)
 
-# ---------- параметры ----------
-def init(*shape, s=0.02): return (rng.standard_normal(shape) * s).astype(np.float32)
-P = {"tok": init(V, DIM), "pos": init(CTX, DIM), "lnf_g": np.ones(DIM, np.float32), "lnf_b": init(DIM, s=0)}
-for l in range(LAYERS):
-    for k, sh in {"qkv": (DIM, 3*DIM), "out": (DIM, DIM), "f1": (DIM, 4*DIM), "f2": (4*DIM, DIM)}.items():
-        P[f"{l}{k}"] = init(*sh)
-    for k in ("b1", "b2"): P[f"{l}{k}"] = np.zeros(4*DIM if k == "b1" else DIM, np.float32)
-    for k in ("n1", "n2"):
-        P[f"{l}{k}g"] = np.ones(DIM, np.float32); P[f"{l}{k}b"] = np.zeros(DIM, np.float32)
+def batch(wiki):
+    rows = []
+    for _ in range(BATCH):
+        if random.random() < 0.25:
+            rows.append(torch.tensor(dialog_window()))
+        else:
+            i = random.randrange(len(wiki) - CTX - 1)
+            rows.append(wiki[i:i + CTX + 1].long())
+    r = torch.stack(rows)
+    return r[:, :-1], r[:, 1:]
 
-def ln(x, g, b):
-    mu = x.mean(-1, keepdims=True); sd = np.sqrt(x.var(-1, keepdims=True) + 1e-5)
-    h = (x - mu) / sd
-    return h * g + b, (h, sd, g)
+# ---------- модель ----------
+class Block(nn.Module):
+    def __init__(s):
+        super().__init__()
+        s.n1, s.n2 = nn.LayerNorm(DIM), nn.LayerNorm(DIM)
+        s.qkv, s.out = nn.Linear(DIM, 3 * DIM), nn.Linear(DIM, DIM)
+        s.f1, s.f2 = nn.Linear(DIM, 4 * DIM), nn.Linear(4 * DIM, DIM)
+    def forward(s, x):
+        B, T, _ = x.shape
+        q, k, v = (t.view(B, T, HEADS, -1).transpose(1, 2) for t in s.qkv(s.n1(x)).chunk(3, -1))
+        o = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        x = x + s.out(o.transpose(1, 2).reshape(B, T, DIM))
+        return x + s.f2(F.relu(s.f1(s.n2(x))))
 
-def ln_back(d, c, G, gk, bk):
-    h, sd, g = c
-    G[gk] = (d * h).sum((0, 1)); G[bk] = d.sum((0, 1))
-    d = d * g
-    return (d - d.mean(-1, keepdims=True) - h * (d * h).mean(-1, keepdims=True)) / sd
+class GPT(nn.Module):
+    def __init__(s):
+        super().__init__()
+        s.tok, s.pos = nn.Embedding(len(CHARS), DIM), nn.Embedding(CTX, DIM)
+        s.blocks = nn.ModuleList(Block() for _ in range(LAYERS))
+        s.nf = nn.LayerNorm(DIM)
+        for m in s.modules():
+            if isinstance(m, (nn.Linear, nn.Embedding)): nn.init.normal_(m.weight, std=0.02)
+            if isinstance(m, nn.Linear): nn.init.zeros_(m.bias)
+    def forward(s, x):
+        h = s.tok(x) + s.pos.weight[:x.shape[1]]
+        for b in s.blocks: h = b(h)
+        return s.nf(h) @ s.tok.weight.T
 
-def lin_grad(x, d): return x.reshape(-1, x.shape[-1]).T @ d.reshape(-1, d.shape[-1])
-
-def step(x, y):
-    B, T = x.shape; H = DIM // HEADS
-    mask = np.triu(np.full((T, T), -1e9, np.float32), 1)
-    h = P["tok"][x] + P["pos"][:T]
-    caches = []
-    for l in range(LAYERS):
-        n1, c1 = ln(h, P[f"{l}n1g"], P[f"{l}n1b"])
-        qkv = (n1 @ P[f"{l}qkv"]).reshape(B, T, 3, HEADS, H).transpose(2, 0, 3, 1, 4)
-        q, k, v = qkv
-        s = q @ k.swapaxes(-1, -2) / np.float32(np.sqrt(H)) + mask
-        s -= s.max(-1, keepdims=True); p = np.exp(s); p /= p.sum(-1, keepdims=True)
-        o = (p @ v).transpose(0, 2, 1, 3).reshape(B, T, DIM)
-        h = h + o @ P[f"{l}out"]
-        n2, c2 = ln(h, P[f"{l}n2g"], P[f"{l}n2b"])
-        u = n2 @ P[f"{l}f1"] + P[f"{l}b1"]
-        r = np.maximum(u, 0)
-        h = h + r @ P[f"{l}f2"] + P[f"{l}b2"]
-        caches.append((c1, n1, q, k, v, p, o, c2, n2, u, r))
-    f, cf = ln(h, P["lnf_g"], P["lnf_b"])
-    logits = f @ P["tok"].T
-    logits -= logits.max(-1, keepdims=True)
-    pr = np.exp(logits); pr /= pr.sum(-1, keepdims=True)
-    m = y >= 0; N = m.sum()
-    bi, ti = np.nonzero(m)
-    loss = -np.log(pr[bi, ti, y[bi, ti]] + 1e-9).mean()
-    # обратный проход
-    G = {}
-    d = pr * m[..., None]; d[bi, ti, y[bi, ti]] -= 1; d /= N
-    G["tok"] = lin_grad(f, d).T
-    d = ln_back(d @ P["tok"], cf, G, "lnf_g", "lnf_b")
-    for l in reversed(range(LAYERS)):
-        c1, n1, q, k, v, p, o, c2, n2, u, r = caches[l]
-        G[f"{l}f2"] = lin_grad(r, d); G[f"{l}b2"] = d.sum((0, 1))
-        du = (d @ P[f"{l}f2"].T) * (u > 0)
-        G[f"{l}f1"] = lin_grad(n2, du); G[f"{l}b1"] = du.sum((0, 1))
-        d = d + ln_back(du @ P[f"{l}f1"].T, c2, G, f"{l}n2g", f"{l}n2b")
-        G[f"{l}out"] = lin_grad(o, d)
-        do = (d @ P[f"{l}out"].T).reshape(B, T, HEADS, H).transpose(0, 2, 1, 3)
-        dp = do @ v.swapaxes(-1, -2)
-        dv = p.swapaxes(-1, -2) @ do
-        ds = p * (dp - (dp * p).sum(-1, keepdims=True)) / np.float32(np.sqrt(H))
-        dq = ds @ k; dk = ds.swapaxes(-1, -2) @ q
-        dqkv = np.stack([dq, dk, dv]).transpose(1, 3, 0, 2, 4).reshape(B, T, 3*DIM)
-        G[f"{l}qkv"] = lin_grad(n1, dqkv)
-        d = d + ln_back(dqkv @ P[f"{l}qkv"].T, c1, G, f"{l}n1g", f"{l}n1b")
-    np.add.at(G["tok"], x, d)
-    G["pos"] = np.zeros_like(P["pos"]); G["pos"][:T] = d.sum(0)
-    return loss, G
-
-def main():
-    print(f"пар: {len(pairs)}, слов в словаре: {V}, параметров: {sum(v.size for v in P.values())}")
-    M = {k: np.zeros_like(v) for k, v in P.items()}; S = {k: np.zeros_like(v) for k, v in P.items()}
-    for it in range(1, STEPS + 1):
-        loss, G = step(*batch())
-        norm = np.sqrt(sum((g*g).sum() for g in G.values()))
-        clip = min(1.0, 1.0 / (norm + 1e-6))
-        lr = 3e-3 * min(1, it/100) * (0.05 + 0.95 * 0.5 * (1 + np.cos(np.pi * it / STEPS)))
-        for k in P:
-            g = G[k] * clip
-            M[k] = 0.9*M[k] + 0.1*g; S[k] = 0.99*S[k] + 0.01*g*g
-            P[k] -= (lr * (M[k]/(1-0.9**it)) / (np.sqrt(S[k]/(1-0.99**it)) + 1e-8)).astype(np.float32)
-        if it % 250 == 0 or it == 1: print(f"шаг {it}/{STEPS}  ошибка {loss:.3f}", flush=True)
-    export()
-
-def export():
-    blob, meta, off = [], {}, 0
-    for k, v in P.items():
-        meta[k] = [off, list(v.shape)]; off += v.size; blob.append(v.astype("<f4").ravel())
-    j = {"itos": itos, "ctx": CTX, "dim": DIM, "heads": HEADS, "layers": LAYERS, "meta": meta,
-         "weights": base64.b64encode(np.concatenate(blob).tobytes()).decode()}
+def export(model):
+    meta, blob, off = {}, [], 0
+    with torch.no_grad():
+        for k, p in model.named_parameters():
+            scale = max(p.abs().max().item(), 1e-8) / 32767
+            q = (p / scale).round().to(torch.int16)
+            p.copy_(q.float() * scale)  # модель в Python = модель в приложении
+            meta[k] = [off, p.numel(), scale]; off += p.numel(); blob.append(q.numpy().ravel())
+    j = {"chars": CHARS, "ctx": CTX, "dim": DIM, "heads": HEADS, "layers": LAYERS, "meta": meta,
+         "weights": base64.b64encode(np.concatenate(blob).astype("<i2").tobytes()).decode()}
     with open(os.path.join(ROOT, "web", "model.js"), "w", encoding="utf-8") as f:
         f.write("const MODEL=" + json.dumps(j, ensure_ascii=False) + ";\n")
-    print("модель сохранена в web/model.js")
+    # эталон для проверки, что приложение считает так же
+    ids = encode("В: привет\nО:")
+    with torch.no_grad(): ref = model(torch.tensor([ids]))[0, -1].tolist()
+    json.dump({"ids": ids, "logits": ref}, open(os.path.join(ROOT, "model", "ref.json"), "w"))
+
+@torch.no_grad()
+def answer(model, q):
+    ids = encode(f"В: {q}\nО:"); start = len(ids)
+    while len(ids) < CTX:
+        lg = model(torch.tensor([ids]))[0, -1]
+        n = int(lg.argmax())
+        if n == 1: break
+        ids.append(n)
+    return "".join(CHARS[i] for i in ids[start:]).strip()
+
+def main():
+    wiki = load_wiki()
+    model = GPT()
+    print(f"параметров: {sum(p.numel() for p in model.parameters()):,}", flush=True)
+    opt = torch.optim.AdamW(model.parameters(), lr=6e-4, weight_decay=0.05, betas=(0.9, 0.95))
+    t0, it = time.time(), 0
+    while (frac := (time.time() - t0) / (MINUTES * 60)) < 1:
+        it += 1
+        for g in opt.param_groups:
+            g["lr"] = 6e-4 * min(1, it / 200) * (0.1 + 0.45 * (1 + math.cos(math.pi * frac)))
+        x, y = batch(wiki)
+        loss = F.cross_entropy(model(x).flatten(0, 1), y.flatten())
+        opt.zero_grad(); loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step()
+        if it % 200 == 0 or it == 1:
+            print(f"шаг {it}  {frac:.0%}  ошибка {loss.item():.3f}  прочитано {it*BATCH*CTX:,} символов", flush=True)
+        if it % 2000 == 0:
+            print("  проба:", answer(model, "что такое солнце"), flush=True)
+    model.eval(); export(model)
+    for q in ["привет", "как дела", "кто ты", "что такое солнце", "расскажи про космос", "почему небо голубое"]:
+        print(q, "->", answer(model, q))
 
 if __name__ == "__main__": main()

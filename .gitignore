@@ -4,3 +4,4 @@ __pycache__/
 android/build/
 android/app/build/
 android/.gradle/
+model/ref.json

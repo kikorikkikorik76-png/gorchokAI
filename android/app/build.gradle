@@ -2,6 +2,6 @@ plugins { id "com.android.application" version "8.5.2" }
 android {
     namespace "ai.gorchok"
     compileSdk 34
-    defaultConfig { applicationId "ai.gorchok"; minSdk 24; targetSdk 34; versionCode 1; versionName "1.0" }
+    defaultConfig { applicationId "ai.gorchok"; minSdk 24; targetSdk 34; versionCode 2; versionName "2.0" }
     sourceSets { main { assets.srcDirs = ["../../web"] } }
 }

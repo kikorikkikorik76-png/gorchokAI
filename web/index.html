@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ГорчокAI</title>
+<title>ГоршокAI</title>
 <style>
 *{box-sizing:border-box}html,body{margin:0;height:100%}
 body{display:flex;flex-direction:column;background:#fff;color:#111;font:16px system-ui,sans-serif}
@@ -13,18 +13,32 @@ header img{width:44px;height:44px}
 form{display:flex;gap:8px;padding:10px 16px;border-top:2px solid #111}
 input{flex:1;min-width:0;padding:12px 16px;border:2px solid #111;border-radius:24px;font:inherit}
 button{padding:0 20px;border:0;border-radius:24px;background:#111;color:#fff;font:inherit}
+.wait{opacity:.55}
 </style></head><body>
-<header><img src="avatar.png" alt="">ГорчокAI</header>
+<header><img src="avatar.png" alt="">ГоршокAI</header>
 <div id="chat"></div>
 <form id="f"><input id="i" placeholder="Напиши сообщение" autocomplete="off"><button>➤</button></form>
 <script src="model.js"></script><script src="engine.js"></script>
 <script>
 const bot = createBot(MODEL), chat = document.getElementById("chat"), input = document.getElementById("i");
 function add(t, c) { const d = document.createElement("div"); d.className = "m " + c; d.textContent = t; chat.append(d); chat.scrollTop = chat.scrollHeight; return d; }
-add("Привет! Я ГорчокAI. Работаю без интернета. О чем поговорим?", "bot");
-document.getElementById("f").onsubmit = e => {
-  e.preventDefault(); const t = input.value.trim(); if (!t) return; input.value = "";
-  add(t, "me"); const d = add("…", "bot");
-  setTimeout(() => { d.textContent = bot(t); chat.scrollTop = chat.scrollHeight; }, 50);
+add("Привет! Я ГоршокAI. Работаю без интернета. О чем поговорим?", "bot");
+let busy = false;
+function type(d, text) {
+  return new Promise(done => {
+    let i = 0; d.textContent = "";
+    (function next() {
+      d.textContent = text.slice(0, ++i); chat.scrollTop = chat.scrollHeight;
+      if (i < text.length) setTimeout(next, /[.!?,]/.test(text[i - 1]) ? 140 : 28); else done();
+    })();
+  });
+}
+document.getElementById("f").onsubmit = async e => {
+  e.preventDefault(); const t = input.value.trim(); if (!t || busy) return; busy = true; input.value = "";
+  add(t, "me"); const d = add("Думаю…", "bot wait");
+  try {
+    const answer = await bot(t, n => { d.textContent = "Думаю… вариант " + n + " из 3"; });
+    d.classList.remove("wait"); await type(d, answer);
+  } finally { busy = false; }
 };
 </script></body></html>
