@@ -24,16 +24,17 @@ def encode(s):
 pairs = [(q, a) for qs, a in D for q in qs]
 lines = [l.strip() for l in open(os.path.join(ROOT, "data", "my_text.txt"), encoding="utf-8") if l.strip()]
 pairs += [(a, [b]) for a, b in zip(lines, lines[1:])]
+math_pairs = []
 for _ in range(1500):
     a, b = random.randint(0, 50), random.randint(0, 50)
-    pairs.append((f"сколько будет {a} + {b}", [f"будет {a+b}."]))
+    math_pairs.append((f"сколько будет {a} + {b}", [f"будет {a+b}."]))
 
 def cap(s): return s[:1].upper() + s[1:]
 
 def dialog_window():
     s = ""
     while len(s) <= CTX:
-        q, ans = random.choice(pairs)
+        q, ans = random.choice(math_pairs if random.random() < 0.1 else pairs)
         if random.random() < 0.4: q = cap(q)
         if random.random() < 0.4 and q[-1] not in "?!.": q += random.choice("?!.")
         s += f"В: {q}\nО: {cap(random.choice(ans))}\n\n"
