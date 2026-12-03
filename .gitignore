@@ -1,0 +1,6 @@
+web/model.js
+__pycache__/
+*.apk
+android/build/
+android/app/build/
+android/.gradle/
