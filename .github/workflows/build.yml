@@ -1,7 +1,7 @@
 name: Обучить ИИ и собрать APK
 on:
   push:
-    branches: [test-v2]
+    branches: [main]
     paths-ignore: ["README.md"]
   workflow_dispatch:
 concurrency:
@@ -12,8 +12,12 @@ permissions:
 jobs:
   stage1:
     uses: ./.github/workflows/stage.yml
-    with: { stage: 1, stages: 2, minutes: 5, release: false }
+    with: { stage: 1, stages: 3, minutes: 305, release: true }
   stage2:
     needs: stage1
     uses: ./.github/workflows/stage.yml
-    with: { stage: 2, stages: 2, minutes: 5, release: false }
+    with: { stage: 2, stages: 3, minutes: 305, release: true }
+  stage3:
+    needs: stage2
+    uses: ./.github/workflows/stage.yml
+    with: { stage: 3, stages: 3, minutes: 305, release: true }
