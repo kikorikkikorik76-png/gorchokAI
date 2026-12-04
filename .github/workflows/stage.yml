@@ -1,0 +1,47 @@
+name: Этап обучения
+on:
+  workflow_call:
+    inputs:
+      stage: { type: number, required: true }
+      stages: { type: number, required: true }
+      minutes: { type: number, required: true }
+      release: { type: boolean, required: true }
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.7" }
+      - run: pip install numpy pyarrow huggingface_hub && pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - if: inputs.stage > 1
+        uses: actions/download-artifact@v4
+        with: { name: "checkpoint-${{ github.run_id }}" }
+      - name: Обучение модели
+        env:
+          STAGE: ${{ inputs.stage }}
+          STAGES: ${{ inputs.stages }}
+          TRAIN_MINUTES: ${{ inputs.minutes }}
+        run: python -u model/train.py
+      - uses: actions/upload-artifact@v4
+        with: { name: "checkpoint-${{ github.run_id }}", path: checkpoint.pt, overwrite: true }
+      - name: Проверка движка приложения
+        run: node model/check.js
+      - name: Постоянный ключ подписи (чтобы обновления ставились поверх)
+        uses: actions/cache@v4
+        with: { path: ~/.android/debug.keystore, key: debug-keystore-v1 }
+      - name: Сборка APK
+        run: gradle -p android assembleDebug --no-daemon
+      - run: cp android/app/build/outputs/apk/debug/app-debug.apk GorshokAI.apk
+      - uses: actions/upload-artifact@v4
+        with: { name: "GorshokAI-${{ inputs.stage }}", path: GorshokAI.apk }
+      - name: Опубликовать в Releases
+        if: inputs.release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v${{ github.run_number }}.${{ inputs.stage }}" GorshokAI.apk --title "ГоршокAI v${{ github.run_number }}, этап ${{ inputs.stage }} из ${{ inputs.stages }}" --notes "Скачай GorshokAI.apk и установи на Android." --latest

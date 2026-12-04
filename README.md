@@ -13,8 +13,8 @@
 Разные диалоги лучше добавлять в `data/dialogs.py`. После сохранения GitHub сам обучит модель и соберет новый APK.
 
 ## Как устроено
-- `model/train.py`: посимвольный GPT (PyTorch), обучается с нуля около 5 часов на GitHub Actions
-- Данные: русская Википедия ([wikimedia/wikipedia](https://huggingface.co/datasets/wikimedia/wikipedia), CC BY-SA) и диалоги из `data/`
+- `model/train.py`: посимвольный GPT (PyTorch), обучается с нуля на GitHub Actions в 3 этапа примерно по 5 часов, после каждого выходит новый APK
+- Данные: [d0rj/ru-instruct](https://huggingface.co/datasets/d0rj/ru-instruct) (Apache-2.0), [Den4ikAI/russian_dialogues](https://huggingface.co/datasets/Den4ikAI/russian_dialogues) (MIT), русская Википедия ([wikimedia/wikipedia](https://huggingface.co/datasets/wikimedia/wikipedia), CC BY-SA) и диалоги из `data/`
 - `web/engine.js`: модель на устройстве, придумывает 3 варианта ответа и выбирает самый уверенный
 - `android/`: приложение
 

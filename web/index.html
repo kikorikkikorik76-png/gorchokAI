@@ -3,42 +3,70 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ГоршокAI</title>
 <style>
-*{box-sizing:border-box}html,body{margin:0;height:100%}
-body{display:flex;flex-direction:column;background:#fff;color:#111;font:16px system-ui,sans-serif}
-header{display:flex;align-items:center;gap:10px;padding:10px 16px;border-bottom:2px solid #111;font-weight:700;font-size:19px}
-header img{width:44px;height:44px}
-#chat{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:10px}
-.m{max-width:82%;padding:10px 14px;border-radius:18px;border:2px solid #111;white-space:pre-wrap;overflow-wrap:anywhere}
-.me{align-self:flex-end;background:#111;color:#fff}.bot{align-self:flex-start}
-form{display:flex;gap:8px;padding:10px 16px;border-top:2px solid #111}
-input{flex:1;min-width:0;padding:12px 16px;border:2px solid #111;border-radius:24px;font:inherit}
-button{padding:0 20px;border:0;border-radius:24px;background:#111;color:#fff;font:inherit}
-.wait{opacity:.55}
+:root{--bg:#0e0f13;--card:#1a1c23;--line:#2b2e39;--text:#eceef3;--dim:#8b90a0;--acc:#7c8cff;--acc2:#a56bff}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}html,body{margin:0;height:100%}
+body{display:flex;flex-direction:column;background:var(--bg);color:var(--text);font:16px/1.45 system-ui,sans-serif}
+header{display:flex;align-items:center;gap:12px;padding:12px 16px;border-bottom:1px solid var(--line)}
+.ava{width:40px;height:40px;filter:invert(1);mix-blend-mode:screen}
+header b{display:block;font-size:18px}header small{color:var(--dim);font-size:12px}
+#new{margin-left:auto;background:var(--card);border:1px solid var(--line);color:var(--text);border-radius:12px;padding:8px 12px;font:inherit;font-size:13px}
+#chat{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:14px}
+#empty{margin:auto;text-align:center}#empty .ava{width:112px;height:112px}
+#empty h2{margin:12px 0 18px;font-size:22px}
+#chips{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+#chips button{background:var(--card);border:1px solid var(--line);color:var(--text);border-radius:20px;padding:9px 14px;font:inherit;font-size:14px}
+.m{white-space:pre-wrap;overflow-wrap:anywhere;animation:in .2s ease-out}
+.me{align-self:flex-end;max-width:82%;padding:10px 15px;border-radius:20px 20px 6px 20px;background:linear-gradient(135deg,var(--acc),var(--acc2));color:#fff}
+.row{display:flex;gap:10px;align-items:flex-start}.row .ava{width:28px;height:28px;flex:none;margin-top:6px}
+.bot{padding:10px 15px;border-radius:6px 20px 20px 20px;background:var(--card);border:1px solid var(--line);min-width:0}
+.wait{color:var(--dim);animation:pulse 1.2s infinite}
+@keyframes pulse{50%{opacity:.45}}@keyframes in{from{opacity:0;transform:translateY(6px)}}
+form{display:flex;gap:10px;margin:8px 12px 14px;padding:6px;background:var(--card);border:1px solid var(--line);border-radius:28px}
+form:focus-within{border-color:var(--acc)}
+input{flex:1;min-width:0;padding:8px 12px;border:0;outline:0;background:none;color:var(--text);font:inherit}
+#send{width:44px;height:44px;flex:none;border:0;border-radius:50%;background:linear-gradient(135deg,var(--acc),var(--acc2));color:#fff;font-size:20px}
+#send:disabled{opacity:.4}
 </style></head><body>
-<header><img src="avatar.png" alt="">ГоршокAI</header>
+<header><img class="ava" src="avatar.png" alt=""><div><b>ГоршокAI</b><small>своя нейросеть · без интернета</small></div><button id="new">Новый чат</button></header>
 <div id="chat"></div>
-<form id="f"><input id="i" placeholder="Напиши сообщение" autocomplete="off"><button>➤</button></form>
+<form id="f"><input id="i" placeholder="Напиши сообщение" autocomplete="off"><button id="send" aria-label="Отправить">↑</button></form>
 <script src="model.js"></script><script src="engine.js"></script>
 <script>
-const bot = createBot(MODEL), chat = document.getElementById("chat"), input = document.getElementById("i");
-function add(t, c) { const d = document.createElement("div"); d.className = "m " + c; d.textContent = t; chat.append(d); chat.scrollTop = chat.scrollHeight; return d; }
-add("Привет! Я ГоршокAI. Работаю без интернета. О чем поговорим?", "bot");
-let busy = false;
-function type(d, text) {
+const bot = createBot(MODEL), chat = document.getElementById("chat"), input = document.getElementById("i"), send = document.getElementById("send");
+let busy = false, history = [], chatId = 0;
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text) e.textContent = text; return e; };
+const avatar = () => { const a = el("img", "ava"); a.src = "avatar.png"; a.alt = ""; return a; };
+const down = () => chat.scrollTop = chat.scrollHeight;
+function welcome() {
+  chat.textContent = "";
+  const box = el("div"), chips = el("div"); box.id = "empty"; chips.id = "chips";
+  for (const t of ["Привет!", "Кто ты?", "Что такое солнце?", "Посоветуй фильм"]) {
+    const b = el("button", "", t); b.type = "button"; b.onclick = () => ask(t); chips.append(b);
+  }
+  box.append(avatar(), el("h2", "", "О чем поговорим?"), chips); chat.append(box);
+}
+function type(d, text, id) {
   return new Promise(done => {
     let i = 0; d.textContent = "";
     (function next() {
-      d.textContent = text.slice(0, ++i); chat.scrollTop = chat.scrollHeight;
-      if (i < text.length) setTimeout(next, /[.!?,]/.test(text[i - 1]) ? 140 : 28); else done();
+      d.textContent = text.slice(0, ++i); down();
+      if (i < text.length && id === chatId) setTimeout(next, /[.!?,]/.test(text[i - 1]) ? 130 : 24); else done();
     })();
   });
 }
-document.getElementById("f").onsubmit = async e => {
-  e.preventDefault(); const t = input.value.trim(); if (!t || busy) return; busy = true; input.value = "";
-  add(t, "me"); const d = add("Думаю…", "bot wait");
+async function ask(t) {
+  if (busy || !t) return; busy = true; send.disabled = true; const id = chatId;
+  document.getElementById("empty")?.remove();
+  chat.append(el("div", "m me", t));
+  const row = el("div", "m row"), d = el("div", "bot wait", "Думаю…"); row.append(avatar(), d); chat.append(row); down();
   try {
-    const answer = await bot(t, n => { d.textContent = "Думаю… вариант " + n + " из 3"; });
-    d.classList.remove("wait"); await type(d, answer);
-  } finally { busy = false; }
-};
+    const answer = await bot(t, n => d.textContent = "Думаю… вариант " + n + " из 3", history);
+    d.classList.remove("wait"); await type(d, answer, id);
+    if (id === chatId) history.push([t, answer]);
+  } catch (e) { d.classList.remove("wait"); d.textContent = "Ошибка: " + e.message; }
+  finally { busy = false; send.disabled = false; }
+}
+document.getElementById("f").onsubmit = e => { e.preventDefault(); if (busy) return; const t = input.value.trim(); input.value = ""; ask(t); };
+document.getElementById("new").onclick = () => { chatId++; history = []; welcome(); };
+welcome();
 </script></body></html>

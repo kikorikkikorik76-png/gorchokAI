@@ -1,7 +1,8 @@
 """ГоршокAI: посимвольная языковая модель (маленький GPT), обучаемая с нуля.
 Веса стартуют случайными. Никаких готовых моделей и API.
-Данные: русская Википедия (CC BY-SA) и диалоги из папки data."""
-import base64, json, math, os, random, sys, time
+Данные: диалоги d0rj/ru-instruct (Apache-2.0) и Den4ikAI/russian_dialogues (MIT),
+русская Википедия (CC BY-SA) и диалоги из папки data."""
+import base64, json, math, os, random, re, sys, time
 import numpy as np
 import torch, torch.nn as nn, torch.nn.functional as F
 
@@ -10,11 +11,13 @@ sys.path.insert(0, os.path.join(ROOT, "data"))
 from dialogs import D
 
 CTX, DIM, HEADS, LAYERS, BATCH = 256, 256, 8, 6, 32
-MINUTES = float(os.environ.get("TRAIN_MINUTES", 300))
+MINUTES = float(os.environ.get("TRAIN_MINUTES", 305))
+STAGE, STAGES = int(os.environ.get("STAGE", 1)), int(os.environ.get("STAGES", 1))
+CKPT = os.path.join(ROOT, "checkpoint.pt")
 CHARS = ["\0", "\n", " "] + list("абвгдежзийклмнопрстуфхцчшщъыьэюяАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ"
          "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,!?:;-—()«»\"'+=*/%")
 STOI = {c: i for i, c in enumerate(CHARS)}
-random.seed(1); torch.manual_seed(1)
+random.seed(STAGE); torch.manual_seed(STAGE)
 
 def encode(s):
     s = s.replace("ё", "е").replace("Ё", "Е").replace("–", "—")
@@ -40,29 +43,114 @@ def dialog_window():
         s += f"В: {q}\nО: {cap(random.choice(ans))}\n\n"
     return encode(s)[:CTX + 1]
 
+def hf_files(repo, test):
+    from huggingface_hub import HfApi
+    return sorted(f for f in HfApi().list_repo_files(repo, repo_type="dataset") if test(f))
+
+def hf_get(repo, name):
+    from huggingface_hub import hf_hub_download
+    return hf_hub_download(repo, name, repo_type="dataset")
+
 def load_wiki():
-    from huggingface_hub import HfApi, hf_hub_download
     import pyarrow.parquet as pq
     repo = "wikimedia/wikipedia"
-    name = sorted(f for f in HfApi().list_repo_files(repo, repo_type="dataset") if f.startswith("20231101.ru/"))[0]
-    pf = pq.ParquetFile(hf_hub_download(repo, name, repo_type="dataset"))
+    name = hf_files(repo, lambda f: f.startswith("20231101.ru/"))[0]
     out, total = [], 0
-    for b in pf.iter_batches(batch_size=500, columns=["text"]):
+    for b in pq.ParquetFile(hf_get(repo, name)).iter_batches(batch_size=500, columns=["text"]):
         t = np.array(encode("\n\n".join(b.column(0).to_pylist())), np.uint8)
         out.append(t); total += len(t)
-        if total > 300_000_000: break
-    data = np.concatenate(out)
-    print(f"Википедия: {len(data):,} символов", flush=True)
-    return torch.from_numpy(data)
+        if total > 60_000_000: break
+    return np.concatenate(out)
 
-def batch(wiki):
+BAD = re.compile(r"(\bху[йеяи]|пизд|\bеба|\bебл|\bбля|\bсук[аи]\b|пидор|мудак|гандон|шлюх|порн|\bсекс|http|@)", re.I)
+
+def block(turns):
+    """turns: список пар (вопрос, ответ) -> один разговор"""
+    return "".join(f"В: {q}\nО: {a}\n" for q, a in turns) + "\n"
+
+def clean(s): return " ".join(str(s).split())
+
+class Corpus:
+    """Много разговоров подряд в одном массиве + места, где каждый начинается."""
+    def __init__(s, texts, limit):
+        buf, starts = bytearray(), []
+        for x in texts:
+            starts.append(len(buf)); buf += bytes(encode(x))
+            if len(buf) > limit: break
+        s.data = np.frombuffer(bytes(buf), np.uint8)
+        s.starts = [i for i in starts if i < len(s.data) - CTX - 1]
+        assert s.starts, "пустой набор данных"
+        print(f"  разговоров: {len(starts):,}, символов: {len(buf):,}", flush=True)
+    def window(s):
+        i = random.choice(s.starts)
+        return s.data[i:i + CTX + 1]
+
+def instruct_texts():
+    import pyarrow.parquet as pq
+    repo = "d0rj/ru-instruct"
+    shown = False
+    for name in hf_files(repo, lambda f: f.endswith(".parquet") and "train" in f):
+        for b in pq.ParquetFile(hf_get(repo, name)).iter_batches(batch_size=1000, columns=["conversations"]):
+            for conv in b.column(0).to_pylist():
+                if not shown: print("  пример:", str(conv)[:300]); shown = True
+                turns, q = [], None
+                for m in conv:
+                    role, text = m["role"].lower(), clean(m["content"])
+                    if role in ("user", "human"): q = text
+                    elif role in ("assistant", "bot", "gpt") and q:
+                        turns.append((q, text)); q = None
+                # только то, что помещается в память модели
+                if turns and len(block(turns[:1])) <= CTX and not BAD.search(block(turns[:1])):
+                    while len(block(turns)) > CTX: turns.pop()
+                    if not BAD.search(block(turns)): yield block(turns)
+
+def chat_texts():
+    shown = False
+    with open(hf_get("Den4ikAI/russian_dialogues", "dataset.jsonl"), encoding="utf-8") as f:
+        for line in f:
+            r = json.loads(line)
+            if not shown: print("  пример:", line[:300]); shown = True
+            if str(r.get("relevance", 1)) != "1": continue
+            q, a = r.get("question"), r.get("answer")
+            if isinstance(q, list): q = q[-1] if q else ""
+            if not q or not a: continue
+            x = block([(clean(q), clean(a))])
+            if len(x) <= 200 and not BAD.search(x): yield x
+
+NAMES = "Саша Маша Дима Аня Максим Катя Артем Даша Иван Настя Никита Лера Кирилл Полина Егор Соня Миша Оля Паша Юля Влад Ксюша Глеб Вика Тимур Алиса Рома Женя".split()
+
+def memory_window():
+    s = ""
+    while len(s) <= CTX:
+        n = random.choice(NAMES) if random.random() < 0.6 else cap("".join(random.choice("бвгдклмнпрст") + random.choice("аеиоу") for _ in range(random.randint(2, 3))))
+        intro = (random.choice(["Меня зовут", "меня зовут", "Мое имя", "Я"]) + " " + n, f"Приятно познакомиться, {n}!")
+        ask = (random.choice(["Как меня зовут?", "а меня как зовут", "А меня как зовут?", "Ты знаешь кто я?", "кто я"]), f"Тебя зовут {n}.")
+        if random.random() < 0.15:
+            s += block([(ask[0], "Пока не знаю. Скажи, как тебя зовут?"), intro])
+        else:
+            mid = [(q, cap(random.choice(a))) for q, a in random.sample(pairs, random.randint(0, 1))]
+            s += block([intro] + mid + [ask])
+    return encode(s)[:CTX + 1]
+
+def load_data():
+    print("диалоги ru-instruct:", flush=True); instr = Corpus(instruct_texts(), 100_000_000)
+    print("диалоги russian_dialogues:", flush=True); chat = Corpus(chat_texts(), 100_000_000)
+    print("Википедия:", flush=True); wiki = load_wiki()
+    print(f"  символов: {len(wiki):,}", flush=True)
+    return instr, chat, wiki
+
+def batch(data):
+    instr, chat, wiki = data
     rows = []
     for _ in range(BATCH):
-        if random.random() < 0.25:
-            rows.append(torch.tensor(dialog_window()))
-        else:
-            i = random.randrange(len(wiki) - CTX - 1)
-            rows.append(wiki[i:i + CTX + 1].long())
+        r = random.random()
+        if r < 0.35: w = instr.window()
+        elif r < 0.75: w = chat.window()
+        elif r < 0.95:
+            i = random.randrange(len(wiki) - CTX - 1); w = wiki[i:i + CTX + 1]
+        elif r < 0.98: w = memory_window()
+        else: w = dialog_window()
+        rows.append(torch.tensor(np.asarray(w, np.int64)))
     r = torch.stack(rows)
     return r[:, :-1], r[:, 1:]
 
@@ -122,25 +210,30 @@ def answer(model, q):
     return "".join(CHARS[i] for i in ids[start:]).strip()
 
 def main():
-    wiki = load_wiki()
+    data = load_data()
     model = GPT()
     print(f"параметров: {sum(p.numel() for p in model.parameters()):,}", flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=6e-4, weight_decay=0.05, betas=(0.9, 0.95))
-    t0, it = time.time(), 0
-    while (frac := (time.time() - t0) / (MINUTES * 60)) < 1:
+    it = 0
+    if STAGE > 1:
+        c = torch.load(CKPT); model.load_state_dict(c["model"]); opt.load_state_dict(c["opt"]); it = c["it"]
+    t0, first = time.time(), it
+    while (local := (time.time() - t0) / (MINUTES * 60)) < 1:
         it += 1
+        frac = (STAGE - 1 + local) / STAGES
         for g in opt.param_groups:
             g["lr"] = 6e-4 * min(1, it / 200) * (0.1 + 0.45 * (1 + math.cos(math.pi * frac)))
-        x, y = batch(wiki)
+        x, y = batch(data)
         loss = F.cross_entropy(model(x).flatten(0, 1), y.flatten())
         opt.zero_grad(); loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step()
-        if it % 200 == 0 or it == 1:
-            print(f"шаг {it}  {frac:.0%}  ошибка {loss.item():.3f}  прочитано {it*BATCH*CTX:,} символов", flush=True)
-        if it % 2000 == 0:
-            print("  проба:", answer(model, "что такое солнце"), flush=True)
+        if it % 200 == 0 or it == first + 1:
+            print(f"этап {STAGE}/{STAGES} шаг {it} {local:.0%} ошибка {loss.item():.3f} прочитано {it*BATCH*CTX:,} символов", flush=True)
+        if it % 1000 == 0:
+            for q in ["Привет", "Что такое солнце?"]: print("  проба:", q, "->", answer(model, q), flush=True)
+    torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "it": it}, CKPT)
     model.eval(); export(model)
-    for q in ["привет", "как дела", "кто ты", "что такое солнце", "расскажи про космос", "почему небо голубое"]:
+    for q in ["Привет", "Здарова", "Как дела?", "Ты кто?", "Что такое солнце?", "Что ты любишь?", "Почему небо голубое?", "Посоветуй фильм"]:
         print(q, "->", answer(model, q))
 
 if __name__ == "__main__": main()

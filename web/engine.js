@@ -49,7 +49,7 @@ function createBot(M) {
   async function variant(prompt, temp, progress) {
     const cache = { n: 0, l: [] }; let h, out = "", score = 0, count = 0;
     for (const id of prompt) { h = step(id, cache); if (cache.n % 4 === 0) await pause(); }
-    while (cache.n < M.ctx && count < 160) {
+    while (cache.n < M.ctx && count < 140) {
       const lg = logits(h); let mx = -Infinity; for (const v of lg) if (v > mx) mx = v;
       const all = Array.from(lg, v => Math.exp(v - mx)), z = all.reduce((a, b) => a + b);
       const top = Array.from(lg, (v, i) => [v, i]).filter(x => x[1] > 0).sort((a, b) => b[0] - a[0]).slice(0, 20);
@@ -66,8 +66,16 @@ function createBot(M) {
   }
 
   // «обдумывание»: модель придумывает несколько вариантов и выбирает самый уверенный
-  async function reply(text, progress = () => {}) {
-    const prompt = encode("В: " + text.replace(/\s+/g, " ").trim().slice(0, 80) + "\nО:");
+  async function reply(text, progress = () => {}, history = []) {
+    const short = (s, n) => s.replace(/\s+/g, " ").trim().slice(0, n);
+    let ctx = "В: " + short(text, 90) + "\nО:";
+    // память разговора: добавляем прошлые реплики, пока помещаются
+    for (let i = history.length - 1; i >= 0; i--) {
+      const turn = "В: " + short(history[i][0], 90) + "\nО: " + short(history[i][1], 140) + "\n";
+      if (turn.length + ctx.length > 130) break;
+      ctx = turn + ctx;
+    }
+    const prompt = encode(ctx);
     let best = null;
     for (const [n, temp] of [0.35, 0.6, 0.75].entries()) {
       const v = await variant(prompt, temp, () => progress(n + 1));
